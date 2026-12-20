@@ -17,7 +17,9 @@ class UploadServerTest {
     private lateinit var directory: File
     private lateinit var server: UploadServer
     private val now = AtomicLong(0)
+    private var spaceChecks = 0
     private var available = Long.MAX_VALUE
+    private var downloadSpace = Long.MAX_VALUE
     private var valid = true
     private val apk = ByteArray(180_000) { (it % 251).toByte() }
 
@@ -27,10 +29,13 @@ class UploadServerTest {
         server.start(1000, true)
     }
 
+    private val downloads get() = File(directory, "Download/Up2TV")
+
     private fun newServer() = UploadServer(
         "127.0.0.1", directory, { "<html>上传</html>".toByteArray() },
         { if (valid) "示例应用 1.0" else null }, {},
-        { available }, { now.get() },
+        { name, write -> writeDownload(downloads, name, write) },
+        { spaceChecks++; if (it) available else downloadSpace }, { now.get() },
     )
 
     @After fun tearDown() {
@@ -94,6 +99,13 @@ class UploadServerTest {
         assertEquals(200, request().first)
     }
 
+    @Test fun largeUploadChecksSpaceInBatchesAndPreservesTail() {
+        val data = ByteArray(9 * 1024 * 1024 + 37) { (it % 251).toByte() }
+        assertEquals(200, request(body = data).first)
+        assertEquals(4, spaceChecks)
+        assertArrayEquals(data, server.packages().single().file.readBytes())
+    }
+
     @Test fun unauthorizedUploadDoesNotCreateFiles() {
         assertEquals(401, request(body = byteArrayOf(1), token = "wrong").first)
         assertTrue(directory.listFiles()!!.isEmpty())
@@ -116,21 +128,60 @@ class UploadServerTest {
         assertEquals(200, request().first)
     }
 
+    @Test fun downloadsAreSeparateAndNeverOverwriteExistingFiles() {
+        assertEquals(200, request().first)
+        valid = false
+        val headers = mapOf("X-File-Name" to "movie.mp4")
+        assertEquals(200, request(headers = headers).first)
+        assertEquals(200, request(body = byteArrayOf(1), headers = headers).first)
+        assertArrayEquals(apk, File(downloads, "movie.mp4").readBytes())
+        assertArrayEquals(byteArrayOf(1), File(downloads, "movie (1).mp4").readBytes())
+        assertEquals(1, server.packages().size)
+        assertEquals(400, request(headers = mapOf("X-File-Name" to "invalid.APK")).first)
+        assertEquals(2, downloads.listFiles()!!.size)
+    }
+
+    @Test fun failedDownloadRemovesPartialFile() {
+        assertThrows(java.io.IOException::class.java) {
+            writeDownload(downloads, "movie.mp4") {
+                it.write(1)
+                throw java.io.IOException()
+            }
+        }
+        assertTrue(downloads.listFiles()!!.isEmpty())
+    }
+
     @Test fun invalidNamesAndTypesAreRejected() {
-        for (name in listOf("a.xapk", "a.apkm", "..%2Fa.apk", "%0Aa.apk", "%ZZ.apk")) {
+        for (name in listOf("..", "%20", "a%2Fb.txt", "a%5Cb.txt", "..%2Fa.apk", "%0Aa.apk", "%ZZ.apk")) {
             assertEquals(400, request(body = byteArrayOf(1), headers = mapOf("X-File-Name" to name)).first)
         }
         assertEquals(400, request(body = byteArrayOf(1), headers = mapOf("Content-Type" to "text/plain")).first)
         assertTrue(directory.listFiles()!!.isEmpty())
     }
 
-    @Test fun missingInvalidAndExcessiveLengthAreRejected() {
+    @Test fun missingAndInvalidLengthsAreRejected() {
         assertTrue(raw("").startsWith("HTTP/1.1 411"))
         assertTrue(raw("Content-Length: invalid").startsWith("HTTP/1.1 411"))
         assertTrue(raw("Content-Length: -1").startsWith("HTTP/1.1 413"))
         assertTrue(raw("Content-Length: 0").startsWith("HTTP/1.1 413"))
-        assertTrue(raw("Content-Length: ${UploadServer.MAX_BYTES + 1}").startsWith("HTTP/1.1 413"))
+        assertTrue(raw("Content-Length: ${Long.MAX_VALUE}").startsWith("HTTP/1.1 400"))
         assertTrue(raw("Transfer-Encoding: chunked").startsWith("HTTP/1.1 400"))
+        assertTrue(directory.listFiles()!!.isEmpty())
+    }
+
+    @Test fun preflightUsesTargetSpaceAndDoesNotReserveOrWrite() {
+        val video = 9L shl 30
+        val headers = mapOf("X-File-Name" to "movie.mp4", "X-File-Size" to video.toString())
+        available = 0
+        downloadSpace = video + UploadServer.RESERVE_BYTES
+        assertEquals(401, request("/check", byteArrayOf(), "wrong", headers).first)
+        assertEquals(200, request("/check", byteArrayOf(), headers = headers).first)
+        assertEquals(400, request("/check", byteArrayOf(), headers = headers + ("X-File-Name" to "app.apk")).first)
+        downloadSpace--
+        assertEquals(400, request("/check", byteArrayOf(), headers = headers).first)
+        downloadSpace = 0
+        assertEquals(400, request(headers = headers).first)
+        assertFalse(server.state.busy)
         assertTrue(directory.listFiles()!!.isEmpty())
     }
 
@@ -183,7 +234,7 @@ class UploadServerTest {
             inValidation.countDown()
             check(release.await(3, TimeUnit.SECONDS))
             "有效 APK"
-        }, {})
+        }, {}, { _, _ -> error("不应写入下载目录") })
         server.start(1000, true)
         var result: Pair<Int, String>? = null
         val thread = Thread { result = request() }.apply { start() }
@@ -207,7 +258,7 @@ class UploadServerTest {
             validating.countDown()
             check(release.await(3, TimeUnit.SECONDS))
             "旧会话的安装包"
-        }, {})
+        }, {}, { _, _ -> error("不应写入下载目录") })
         server.start(1000, true)
         val upload = Thread { runCatching { request(body = byteArrayOf(1, 2, 3)) } }.apply { start() }
         try {

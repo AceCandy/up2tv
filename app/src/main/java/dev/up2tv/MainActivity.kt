@@ -1,10 +1,12 @@
 package dev.up2tv
 
+import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.net.ConnectivityManager
 import android.net.LinkProperties
@@ -13,6 +15,8 @@ import android.net.NetworkRequest
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.os.StatFs
 import android.provider.Settings
 import android.view.View
 import android.view.WindowManager
@@ -21,18 +25,25 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
+import android.widget.Toast
 import androidx.core.content.FileProvider
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
 import java.io.File
 import java.io.IOException
+import java.net.BindException
 import java.net.Inet4Address
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.concurrent.thread
 
 class MainActivity : Activity() {
+    private lateinit var version: Button
+    private lateinit var installedVersion: String
+    private var updateTask: Thread? = null
+    private var availableUpdate: AppUpdate? = null
     private lateinit var status: TextView
     private lateinit var detail: TextView
     private lateinit var address: TextView
@@ -48,6 +59,9 @@ class MainActivity : Activity() {
     private var listeningAddress: String? = null
     private var awaitingPermission = false
     private var pendingInstall: File? = null
+    private lateinit var packagesTab: Button
+    private lateinit var downloadsTab: Button
+    private var showingDownloads = false
     private var renderedPackageBusy: Boolean? = null
     private var registered = false
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
@@ -58,6 +72,14 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
+        version = findViewById(R.id.version)
+        installedVersion = packageManager.getPackageInfo(packageName, 0).versionName.orEmpty()
+        version.compoundDrawablePadding = (6 * resources.displayMetrics.density).toInt()
+        version.setOnClickListener {
+            val update = availableUpdate
+            if (update == null) checkForUpdate(manual = true) else offerUpdate(update)
+        }
+        File(cacheDir, "updates").listFiles()?.forEach { it.delete() }
         status = findViewById(R.id.status)
         detail = findViewById(R.id.detail)
         address = findViewById(R.id.address)
@@ -67,6 +89,13 @@ class MainActivity : Activity() {
         toggle = findViewById(R.id.toggle)
         packageList = findViewById(R.id.package_list)
         packageCount = findViewById(R.id.package_count)
+        packagesTab = findViewById(R.id.packages_tab)
+        downloadsTab = findViewById(R.id.downloads_tab)
+        packagesTab.setOnClickListener { showFiles(false) }
+        downloadsTab.setOnClickListener {
+            if (needsStoragePermission()) requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), 1)
+            else showFiles(true)
+        }
         connectivity = getSystemService(ConnectivityManager::class.java)
         if (!directory.isDirectory && !directory.mkdirs()) {
             status.text = "无法创建接收目录，请检查电视存储空间。"
@@ -83,21 +112,24 @@ class MainActivity : Activity() {
             if (server == null) startReceiving() else confirmStop { stopReceiving() }
         }
         toggle.requestFocus()
-    }
-
-    override fun onStart() {
-        super.onStart()
         try {
             connectivity.registerNetworkCallback(NetworkRequest.Builder().build(), networkCallback)
             registered = true
         } catch (_: RuntimeException) {
             // 部分固件不提供网络回调；开启接收时仍会检查实际地址。
         }
-        if (server == null && toggle.isEnabled) startReceiving()
+        if (toggle.isEnabled) startReceiving()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        checkNetwork()
+        checkForUpdate(manual = false)
     }
 
     override fun onResume() {
         super.onResume()
+        if (showingDownloads) renderPackages(force = true)
         if (awaitingPermission) {
             awaitingPermission = false
             val file = pendingInstall
@@ -107,17 +139,19 @@ class MainActivity : Activity() {
         }
     }
 
-    override fun onStop() {
+    // 播放器和安装器会触发 onStop，返回时仍复用同一个接收会话。
+    override fun onDestroy() {
+        updateTask?.interrupt()
         stopReceiving()
         if (registered) {
             connectivity.unregisterNetworkCallback(networkCallback)
             registered = false
         }
-        super.onStop()
+        super.onDestroy()
     }
 
     @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
-    override fun onBackPressed() = confirmStop { super.onBackPressed() }
+    override fun onBackPressed() = confirmStop { finish() }
 
     private fun confirmStop(action: () -> Unit) {
         if (server?.state?.busy != true) {
@@ -154,12 +188,25 @@ class MainActivity : Activity() {
             return
         }
         lateinit var active: UploadServer
-        active = UploadServer(ip, directory, { assets.open(it).use { stream -> stream.readBytes() } },
+        fun createServer(port: Int) = UploadServer(ip, directory, { assets.open(it).use { stream -> stream.readBytes() } },
             ::describeApk, { next ->
                 runOnUiThread { if (server === active) render(next) }
-            })
+            }, { name, write ->
+                if (needsStoragePermission()) {
+                    runOnUiThread { if (server === active) requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), 1) }
+                    throw SecurityException()
+                }
+                saveDownload(name, write)
+            }, ::freeBytes, port = port)
+        active = createServer(9527)
         try {
-            active.start(UploadServer.IDLE_TIMEOUT, true)
+            try {
+                active.start(UploadServer.IDLE_TIMEOUT, true)
+            } catch (_: BindException) {
+                active.stop()
+                active = createServer(0)
+                active.start(UploadServer.IDLE_TIMEOUT, true)
+            }
             server = active
             listeningAddress = ip
             val matrix = QRCodeWriter().encode("${active.url}/#${active.token}", BarcodeFormat.QR_CODE,
@@ -201,65 +248,139 @@ class MainActivity : Activity() {
         renderPackages()
     }
 
+    private fun needsStoragePermission() = Build.VERSION.SDK_INT < 29 &&
+        checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
+
+    // 与 MediaStore 的主存储卷保持一致，公共存储不可用时禁止上传。
+    @Suppress("DEPRECATION")
+    private fun freeBytes(isApk: Boolean): Long {
+        if (isApk) return directory.usableSpace
+        if (Environment.getExternalStorageState() != Environment.MEDIA_MOUNTED) return 0
+        return runCatching { StatFs(Environment.getExternalStorageDirectory().path).availableBytes }.getOrDefault(0)
+    }
+
     private fun render(state: TransferState) {
         status.text = state.message
         progress.visibility = if (state.total > 0) View.VISIBLE else View.GONE
-        progress.progress = if (state.total > 0) (state.received * 100 / state.total).toInt() else 0
-        detail.text = when {
-            state.busy -> "${size(state.received)} / ${size(state.total)} · 请保持上传网页在前台"
-            else -> "可连续上传 · 单个 APK 最大 1 GiB"
+        progress.progress = if (state.total > 0) (state.received * 100.0 / state.total).toInt() else 0
+        state.savedDownload?.let { showingDownloads = it }
+        renderPackages(state.busy, force = state.savedDownload != null)
+        if (state.busy) {
+            val progressText = "${formatSize(state.received)} / ${formatSize(state.total)}"
+            detail.text = when {
+                state.received == state.total -> "$progressText · 正在保存"
+                state.bytesPerSecond <= 0 -> progressText
+                else -> {
+                    val seconds = (state.total - state.received + state.bytesPerSecond - 1) / state.bytesPerSecond
+                    val eta = if (seconds >= 60) "${seconds / 60} 分 ${seconds % 60} 秒" else "$seconds 秒"
+                    "$progressText · ${formatSize(state.bytesPerSecond)}/s · 约剩 $eta"
+                }
+            }
         }
-        renderPackages(state.busy)
+    }
+
+    private fun showFiles(downloads: Boolean) {
+        showingDownloads = downloads
+        renderPackages(force = true)
     }
 
     private fun renderPackages(busy: Boolean = server?.state?.busy == true, force: Boolean = false) {
         if (!force && renderedPackageBusy == busy) return
         renderedPackageBusy = busy
-        val focusedFile = currentFocus?.tag as? File
+        packagesTab.isSelected = !showingDownloads
+        downloadsTab.isSelected = showingDownloads
+        if (!busy) {
+            val location = if (showingDownloads) "Download/Up2TV/" else "应用私有目录"
+            detail.text = "$location · 剩余 ${formatSize(freeBytes(!showingDownloads))}"
+        }
+        val focusedFile = currentFocus?.tag
         val focusedAction = currentFocus?.id
         packageList.removeAllViews()
-        val packages = server?.packages() ?: UploadServer.listPackages(directory)
-        packageCount.text = "${packages.size} 个"
-        if (packages.isEmpty()) {
+        val dateFormat = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
+        fun addRow(key: Any, title: String?, name: String, bytes: Long, modified: Long,
+                   open: () -> Unit, delete: () -> Unit) {
+            val row = layoutInflater.inflate(R.layout.package_row, packageList, false)
+            row.findViewById<TextView>(R.id.package_title).text = title ?: "无法识别的 APK"
+            row.findViewById<TextView>(R.id.package_name).apply {
+                text = name
+                visibility = if (showingDownloads) View.GONE else View.VISIBLE
+            }
+            row.findViewById<TextView>(R.id.package_details).text =
+                "${formatSize(bytes)} · ${dateFormat.format(Date(modified))}"
+            row.findViewById<Button>(R.id.install).apply {
+                tag = key
+                text = if (showingDownloads) "打开" else "安装"
+                contentDescription = "$text $name"
+                isEnabled = !busy && title != null
+                setOnClickListener { open() }
+            }
+            row.findViewById<Button>(R.id.delete).apply {
+                tag = key
+                contentDescription = "删除 $name"
+                isEnabled = !busy
+                setOnClickListener { delete() }
+            }
+            packageList.addView(row)
+        }
+        var empty = if (showingDownloads) "还没有其他文件" else "还没有安装包"
+        if (showingDownloads) {
+            runCatching { listDownloads() }.onFailure { empty = "无法读取下载目录，请检查存储权限。" }
+                .getOrDefault(emptyList()).forEach { item ->
+                    addRow(item.uri, item.name, item.name, item.bytes, item.modified,
+                        { openDownload(item) }, { confirmDelete(item) })
+                }
+        } else {
+            UploadServer.listPackages(directory).forEach { stored ->
+                val file = stored.file
+                addRow(file, describeApk(file), stored.name, file.length(), file.lastModified(),
+                    { requestInstall(file) }, { confirmDelete(file) })
+            }
+        }
+        val count = packageList.childCount
+        packageCount.text = "$count 个"
+        if (count == 0) {
             packageList.addView(TextView(this).apply {
-                text = "还没有文件\n手机扫码上传，文件会保存在这里。"
+                text = empty
                 textSize = 17f
                 gravity = android.view.Gravity.CENTER
                 layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.MATCH_PARENT)
                 setTextColor(resources.getColor(R.color.secondary, theme))
             })
-            if (focusedFile != null) toggle.requestFocus()
-            return
-        }
-        val dateFormat = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
-        packages.forEach { stored ->
-            val row = layoutInflater.inflate(R.layout.package_row, packageList, false)
-            val description = describeApk(stored.file)
-            row.findViewById<TextView>(R.id.package_title).text = description ?: "无法识别的 APK"
-            row.findViewById<TextView>(R.id.package_name).text = stored.name
-            val receivedAt = dateFormat.format(Date(stored.file.lastModified()))
-            row.findViewById<TextView>(R.id.package_details).text =
-                "${size(stored.file.length())} · $receivedAt 接收"
-            row.findViewById<Button>(R.id.install).apply {
-                tag = stored.file
-                contentDescription = "安装 ${stored.name}"
-                isEnabled = !busy && description != null
-                setOnClickListener { requestInstall(stored.file) }
-            }
-            row.findViewById<Button>(R.id.delete).apply {
-                tag = stored.file
-                contentDescription = "删除 ${stored.name}"
-                isEnabled = !busy
-                setOnClickListener { confirmDelete(stored.file) }
-            }
-            packageList.addView(row)
         }
         if (focusedFile != null) {
-            val index = packages.indexOfFirst { it.file == focusedFile }.coerceAtLeast(0)
-            val action = packageList.getChildAt(index).findViewById<Button>(focusedAction ?: R.id.install)
-            if (!busy && action.isEnabled) action.requestFocus() else toggle.requestFocus()
+            val tab = if (showingDownloads) downloadsTab else packagesTab
+            val action = packageList.findViewWithTag<Button>(focusedFile)?.let {
+                (it.parent as View).findViewById<Button>(focusedAction ?: R.id.install)
+            }
+            if (action?.isEnabled == true) action.requestFocus() else tab.requestFocus()
         }
+    }
+
+    private fun openDownload(item: Download) {
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(item.uri, contentResolver.getType(item.uri) ?: "*/*")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                clipData = ClipData.newRawUri(item.name, item.uri)
+            })
+        } catch (_: ActivityNotFoundException) {
+            status.text = "电视上没有能打开此文件的应用。"
+        } catch (_: SecurityException) {
+            status.text = "无法访问文件，请检查存储权限。"
+        }
+    }
+
+    private fun confirmDelete(item: Download) {
+        AlertDialog.Builder(this).setTitle("删除文件？")
+            .setMessage("将从 Download/Up2TV/ 删除「${item.name}」。")
+            .setNegativeButton("保留", null)
+            .setPositiveButton("删除") { _, _ ->
+                val deleted = server?.state?.busy != true &&
+                    runCatching { contentResolver.delete(item.uri, null, null) == 1 }.getOrDefault(false)
+                status.text = if (deleted) "文件已删除。" else "暂时无法删除，请刷新后重试。"
+                renderPackages(force = true)
+            }.show()
     }
 
     private fun confirmDelete(file: File) {
@@ -291,6 +412,89 @@ class MainActivity : Activity() {
         null
     }
 
+    private fun showVersion(hasUpdate: Boolean) {
+        version.text = "v$installedVersion"
+        version.contentDescription = if (hasUpdate) "有新版本，查看更新" else "当前版本 $installedVersion，检查更新"
+        version.setCompoundDrawablesWithIntrinsicBounds(0, 0, if (hasUpdate) R.drawable.update_dot else 0, 0)
+    }
+
+    private fun checkForUpdate(manual: Boolean) {
+        if (updateTask != null) {
+            if (manual) Toast.makeText(this, "正在检查更新…", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val prefs = getSharedPreferences("updates", MODE_PRIVATE)
+        val now = System.currentTimeMillis()
+        showVersion(prefs.getString("availableFor", null) == installedVersion)
+        if (!manual && now - prefs.getLong("checked", 0) in 0 until 86_400_000L) return
+        prefs.edit().putLong("checked", now).apply()
+        if (manual) version.text = "检查中…"
+        updateTask = thread {
+            val result = runCatching { latestUpdate(installedVersion) }
+            runOnUiThread {
+                updateTask = null
+                if (isDestroyed || isFinishing) return@runOnUiThread
+                if (result.isSuccess) {
+                    availableUpdate = result.getOrNull()
+                    prefs.edit().putString("availableFor", if (availableUpdate != null) installedVersion else null).apply()
+                }
+                showVersion(prefs.getString("availableFor", null) == installedVersion)
+                if (!hasWindowFocus()) return@runOnUiThread
+                val update = availableUpdate
+                if (update != null && server?.state?.busy != true) offerUpdate(update)
+                else if (manual) {
+                    val message = when {
+                        result.isFailure -> "检查失败，请确认电视能访问 GitHub。"
+                        update != null -> "发现新版本，请在上传结束后更新。"
+                        else -> "已是最新版本"
+                    }
+                    Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    private fun offerUpdate(update: AppUpdate) {
+        if (updateTask != null) return
+        if (server?.state?.busy == true) {
+            Toast.makeText(this, "请在上传结束后更新。", Toast.LENGTH_SHORT).show()
+            return
+        }
+        AlertDialog.Builder(this).setTitle("发现新版本 v${update.version}")
+            .setMessage(update.notes.ifBlank { "下载并安装最新正式版？" })
+            .setNegativeButton("稍后提醒", null)
+            .setPositiveButton("立即更新") { _, _ -> installUpdate(update) }
+            .show()
+    }
+
+    private fun installUpdate(update: AppUpdate) {
+        version.text = "下载中…"
+        updateTask = thread {
+            val result = runCatching {
+                downloadUpdate(update) { percent ->
+                    runOnUiThread { version.text = "下载 $percent%" }
+                }
+            }
+            runOnUiThread {
+                updateTask = null
+                val file = result.getOrNull()
+                if (!isDestroyed) showVersion(true)
+                if (isDestroyed || isFinishing || !hasWindowFocus()) {
+                    file?.delete()
+                    return@runOnUiThread
+                }
+                when {
+                    file == null -> Toast.makeText(this, "下载或校验失败，请检查网络和剩余空间。", Toast.LENGTH_LONG).show()
+                    server?.state?.busy == true -> {
+                        file.delete()
+                        Toast.makeText(this, "请在上传结束后更新。", Toast.LENGTH_LONG).show()
+                    }
+                    else -> requestInstall(file)
+                }
+            }
+        }
+    }
+
     private fun requestInstall(file: File) {
         if (!file.isFile) return
         if (Build.VERSION.SDK_INT >= 26 && !packageManager.canRequestPackageInstalls()) {
@@ -315,7 +519,6 @@ class MainActivity : Activity() {
 
     private fun launchInstaller(file: File) {
         if (!file.isFile) return
-        stopReceiving()
         try {
             val uri = FileProvider.getUriForFile(this, "$packageName.files", file)
             startActivity(Intent(Intent.ACTION_VIEW).apply {
@@ -330,6 +533,4 @@ class MainActivity : Activity() {
             status.text = "安装被系统拒绝，请检查安装权限或电视固件限制。"
         }
     }
-
-    private fun size(bytes: Long) = String.format(Locale.ROOT, "%.1f MiB", bytes / (1024.0 * 1024))
 }

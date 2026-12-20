@@ -1,6 +1,11 @@
 "use strict";
 const byId = (id) => document.getElementById(id);
-const maxBytes = 1024 * 1024 * 1024;
+function size(bytes) {
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GiB`;
+  if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MiB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${bytes} B`;
+}
 let token = /^#[a-f0-9]{48}$/.test(location.hash) ? location.hash.slice(1) : "";
 let request = null;
 if (location.hash) history.replaceState(null, "", location.pathname);
@@ -46,12 +51,12 @@ byId("pair-form").addEventListener("submit", async (event) => {
 
 function selected() {
   const file = byId("apk").files[0];
-  const valid = file && /\.apk$/i.test(file.name) && file.size > 0 && file.size <= maxBytes;
+  const valid = file && file.size > 0;
   byId("upload-button").disabled = !valid;
   byId("file-info").hidden = !file;
   byId("file-info").textContent = file
-    ? `${file.name} · ${(file.size / 1024 / 1024).toFixed(1)} MiB` : "";
-  message("upload-status", file && !valid ? "请选择非空且不超过 1 GiB 的 .apk 文件。" : "", Boolean(file && !valid));
+    ? `${file.name} · ${size(file.size)}` : "";
+  message("upload-status", file && !valid ? "请选择非空文件。" : "", Boolean(file && !valid));
   return valid;
 }
 byId("apk").addEventListener("change", selected);
@@ -60,36 +65,58 @@ byId("upload-form").addEventListener("submit", (event) => {
   event.preventDefault();
   if (request || !token || !selected()) return;
   const file = byId("apk").files[0];
-  const xhr = new XMLHttpRequest();
-  request = xhr;
   byId("apk").disabled = true;
   byId("upload-button").disabled = true;
-  byId("upload-button").textContent = "正在上传…";
   byId("cancel-button").hidden = false;
-  byId("transfer").hidden = false;
-  byId("progress").value = 0;
-  byId("progress-label").textContent = "上传进度 0%";
   byId("reconnect").hidden = true;
-  message("upload-status", "上传中，请保持页面打开。");
-  xhr.open("POST", "/upload");
-  xhr.timeout = 30 * 60 * 1000;
+  send(file, true);
+});
+
+function send(file, checking) {
+  const xhr = new XMLHttpRequest();
+  request = xhr;
+  byId("upload-button").textContent = checking ? "正在检查空间…" : "正在上传…";
+  byId("transfer").hidden = checking;
+  byId("progress").value = 0;
+  byId("progress-label").textContent = `0% · 0 B / ${size(file.size)}`;
+  message("upload-status", checking ? "正在检查电视剩余空间…" : "上传中，请保持页面打开。");
+  xhr.open("POST", checking ? "/check" : "/upload");
+  if (checking) {
+    xhr.timeout = 15000;
+    xhr.setRequestHeader("X-File-Size", String(file.size));
+  }
   xhr.setRequestHeader("Content-Type", "application/octet-stream");
   xhr.setRequestHeader("X-Up2TV-Token", token);
   xhr.setRequestHeader("X-File-Name", encodeURIComponent(file.name));
+  let lastTime = performance.now();
+  let lastBytes = 0;
+  let estimate = "";
   xhr.upload.onprogress = (progress) => {
-    if (!progress.lengthComputable) return;
+    if (checking || !progress.lengthComputable) return;
     const percent = Math.floor(progress.loaded / progress.total * 100);
     byId("progress").value = percent;
-    byId("progress-label").textContent = `上传进度 ${percent}%`;
-    if (percent === 100) message("upload-status", "文件已发送，正在等待电视检查安装包…");
+    const now = performance.now();
+    if (now - lastTime >= 500 && progress.loaded > lastBytes) {
+      const speed = (progress.loaded - lastBytes) * 1000 / (now - lastTime);
+      const seconds = Math.ceil((progress.total - progress.loaded) / speed);
+      const eta = seconds >= 60 ? `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒` : `${seconds} 秒`;
+      estimate = ` · ${size(speed)}/s · 约剩 ${eta}`;
+      lastTime = now;
+      lastBytes = progress.loaded;
+    }
+    byId("progress-label").textContent = `${percent}% · ${size(progress.loaded)} / ${size(progress.total)}` +
+      (percent < 100 ? estimate : "");
+    if (percent === 100) message("upload-status", "文件已发送，正在等待电视保存文件…");
   };
   xhr.onload = () => {
     const success = xhr.status === 200;
+    if (success && checking) return send(file, false);
     message("upload-status", xhr.responseText || "电视未返回结果，请查看电视屏幕。", !success);
     if (success) {
       byId("apk").value = "";
-      byId("file-info").textContent = "可继续选择下一个 APK。";
+      byId("file-info").textContent = "可继续选择下一个文件。";
       byId("progress").value = 100;
+      byId("progress-label").textContent = `100% · ${size(file.size)}`;
     } else if (xhr.status === 401 || xhr.status === 403) byId("reconnect").hidden = false;
   };
   xhr.onerror = () => {
@@ -100,16 +127,17 @@ byId("upload-form").addEventListener("submit", (event) => {
     message("upload-status", "上传超时，请查看电视状态后重试。", true);
     byId("reconnect").hidden = false;
   };
-  xhr.onabort = () => message("upload-status", "已取消传输。若文件已发送完成，请在电视上检查并删除。");
+  xhr.onabort = () => message("upload-status", checking ? "已取消检查。" : "已取消传输。若文件已发送完成，请在电视上检查并删除。");
   xhr.onloadend = () => {
+    if (request !== xhr) return;
     request = null;
     byId("apk").disabled = false;
     byId("upload-button").disabled = !byId("apk").files.length;
     byId("upload-button").textContent = "上传到电视";
     byId("cancel-button").hidden = true;
   };
-  xhr.send(file);
-});
+  xhr.send(checking ? null : file);
+}
 byId("cancel-button").addEventListener("click", () => request?.abort());
 byId("reconnect").addEventListener("click", () => {
   token = "";
